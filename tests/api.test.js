@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {openDatabase} from '../backend/db.js';
+import {createApp} from '../backend/app.js';
+
+test('SpendWise auth, private ledger, exact totals, budgets, demo and CRUD',async t=>{
+  const db=openDatabase(':memory:');
+  const server=createApp(db,'test-only-secret-0123456789-abcdefghijkl').listen(0,'127.0.0.1');
+  await new Promise(resolve=>server.once('listening',resolve));
+  t.after(async()=>{await new Promise(resolve=>server.close(resolve));db.close()});
+  const base='http://127.0.0.1:'+server.address().port+'/api';
+  async function req(path,method='GET',body,cookie){
+    const res=await fetch(base+path,{method,headers:{...(method!=='GET'?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:res.status,body:await res.json(),cookie:res.headers.get('set-cookie')?.split(';')[0],fullCookie:res.headers.get('set-cookie')};
+  }
+  assert.equal((await req('/dashboard?month=2026-12')).status,401);
+  assert.equal((await req('/auth/register','POST',{name:'Test',email:'bad',password:'1'})).status,400);
+  const account={name:'Tester',email:'tester@example.test',password:'Test-password-123'};
+  const reg=await req('/auth/register','POST',account);assert.equal(reg.status,201);assert.match(reg.fullCookie,/HttpOnly/i);
+  const cookie=reg.cookie;
+  assert.equal((await req('/auth/me','GET',undefined,cookie)).body.user.email,account.email);
+  assert.equal((await req('/auth/register','POST',account)).status,409);
+  assert.equal((await req('/auth/login','POST',{...account,password:'incorrect-password'})).status,401);
+  assert.equal((await req('/auth/login','POST',account)).status,200);
+  const expense={type:'expense',description:'Groceries',category:'Food & dining',amountPaise:125099,date:'2026-12-15'};
+  const income={type:'income',description:'Salary',category:'Salary',amountPaise:5678912,date:'2026-12-01'};
+  assert.equal((await req('/transactions','POST',{...expense,date:'2026-02-30'},cookie)).status,400);
+  assert.equal((await req('/transactions','POST',{...expense,amountPaise:-1},cookie)).status,400);
+  assert.equal((await req('/transactions','POST',{...expense,category:'Salary'},cookie)).status,400);
+  const e=await req('/transactions','POST',expense,cookie);assert.equal(e.status,201);
+  assert.equal((await req('/transactions','POST',income,cookie)).status,201);
+  await req('/transactions','POST',{...expense,date:'2026-11-10',amountPaise:10000},cookie);
+  let data=(await req('/dashboard?month=2026-12','GET',undefined,cookie)).body;
+  assert.deepEqual(data.summary,{income:5678912,expense:125099,balance:5553813});
+  assert.equal(data.history.length,6);assert.equal(data.history[4].expense,10000);assert.equal(data.breakdown[0].amountPaise,125099);
+  assert.equal((await req('/transactions?month=2026-12','GET',undefined,cookie)).body.transactions.length,2);
+  assert.equal((await req('/transactions?month=all','GET',undefined,cookie)).body.transactions.length,3);
+  assert.equal((await req('/dashboard?month=not-a-month','GET',undefined,cookie)).status,400);
+  assert.equal((await req('/budget/2026-12','PUT',{amountPaise:4000000},cookie)).status,200);
+  data=(await req('/dashboard?month=2026-12','GET',undefined,cookie)).body;
+  assert.equal(data.budget,4000000);
+  const other=await req('/auth/register','POST',{name:'Other',email:'other@example.test',password:'Other-password-123'});
+  assert.equal((await req('/transactions?month=all','GET',undefined,other.cookie)).body.transactions.length,0);
+  assert.equal((await req('/transactions/'+e.body.transaction.id,'PUT',expense,other.cookie)).status,404);
+  assert.equal((await req('/transactions/'+e.body.transaction.id,'DELETE',{},other.cookie)).status,404);
+  assert.equal((await req('/dashboard?month=2026-12','GET',undefined,other.cookie)).body.budget,null);
+  assert.equal((await req('/transactions/'+e.body.transaction.id,'PUT',{...expense,amountPaise:250099},cookie)).status,200);
+  assert.equal((await req('/dashboard?month=2026-12','GET',undefined,cookie)).body.summary.expense,250099);
+  assert.equal((await req('/transactions/'+e.body.transaction.id,'DELETE',{},cookie)).status,200);
+  assert.equal((await req('/dashboard?month=2026-12','GET',undefined,cookie)).body.summary.expense,0);
+  assert.equal((await req('/budget/2026-12','DELETE',{},cookie)).status,200);
+  assert.equal((await req('/dashboard?month=2026-12','GET',undefined,cookie)).body.budget,null);
+  const demo=await req('/auth/demo','POST',{month:'2026-12'});assert.equal(demo.status,201);assert.equal(demo.body.user.demo,true);
+  assert.equal((await req('/dashboard?month=2026-12','GET',undefined,demo.cookie)).body.recent.length,5);
+  assert.equal((await req('/auth/logout','POST',{},demo.cookie)).status,200);
+  assert.equal((await req('/auth/me','GET',undefined,demo.cookie)).body.user,null);
+  assert.equal((await req('/auth/logout','POST',{},cookie)).status,200);
+});
